@@ -28,7 +28,7 @@ def main():
     policy_init = (Path(__file__).parents[1] / "input" / "policy_init.txt").read_text(encoding="utf-8")
 
     # Separate train/test
-    labels = labels.sample(frac=1, random_state=1234)
+    labels = labels.sample(frac=1, random_state=3247)
     num_train = int(len(labels) * TRAINTEST_SPLIT)
     labels_train, labels_test = labels.iloc[:num_train], labels.iloc[num_train:]
 

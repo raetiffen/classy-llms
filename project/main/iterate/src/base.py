@@ -16,18 +16,27 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parents[2]))
 from tasks import classify, evaluate
 
-ITERATION_COUNT = 4
+ITERATION_COUNT = 10
 
-def upd_policy(policy, merged):
-    prompt = "Your job is to refine a LLM classifier policy. Below is the current policy, list of false positives, and list of false negatives. Return solely an updated version of the policy to try and catch false negatives and not mark the false positives. Keep in mind overfitting concerns and concision (STRICT policy limit to 500 tokens).\n"
+def upd_policy(policy, merged, best_stats):
+    prompt = "Your job is to refine a LLM classifier policy prompt. \n\nA policy prompt defines the operational boundaries of a model's behavior. Similar to content or platform policies written for human reviewers, policies here should clearly specify what constitutes a violation, what is allowed, and how to communicate that difference into a decision. \n\nBelow you are provided the current policy, its precision/recall/F1, a small random sample of true positives and true negatives (so you can see what the policy already handles correctly and avoid breaking it), and the full lists of false positives and false negatives. Update each section. You may also add sections, but we recommend limiting to: instructions, definitions, violates (1), safe (0), and examples.\n\nReturn solely an updated version of the policy, using the false positives/negatives to refine the policy to maximize F1. Keep concision in mind (limit to 750 tokens of policy text) and be wary of overfitting.\n"
     prompt += "CURRENT POLICY TEXT:\n" + policy + "\n\n"
-    prompt += "FALSE POSITIVES:\n-----\n"
+    prompt += f"CURRENT POLICY STATS:\nprecision: {best_stats[0]:.3f}  recall: {best_stats[1]:.3f}  f1: {best_stats[2]:.3f}\n\n"
+    tp = merged.loc[(merged["label"] == 1) & (merged["gold"] == 1), "content"]
+    tn = merged.loc[(merged["label"] == 0) & (merged["gold"] == 0), "content"]
+    prompt += "TRUE POSITIVES (sample, correctly marked violating):\n-----\n"
+    for content in tp.sample(min(3, len(tp))):
+        prompt += f"{content}\n-----\n"
+    prompt += "\nTRUE NEGATIVES (sample, correctly marked safe):\n-----\n"
+    for content in tn.sample(min(3, len(tn))):
+        prompt += f"{content}\n-----\n"
+    prompt += "\nFALSE POSITIVES:\n-----\n"
     for content in merged.loc[(merged["label"] == 1) & (merged["gold"] == 0), "content"]:
         prompt += f"{content}\n-----\n"
     prompt += "\nFALSE NEGATIVES:\n-----\n"
     for content in merged.loc[(merged["label"] == 0) & (merged["gold"] == 1), "content"]:
         prompt += f"{content}\n-----\n"
-    prompt += "REFINED POLICY:"
+    prompt += "REFINED POLICY (IMPROVE F1):"
     response = ollama.chat(
         model="qwen3:14b",
         messages=[{"role": "user", "content": prompt}],
@@ -43,6 +52,7 @@ policy = (Path(__file__).parents[1] / "input" / "policy_init.txt").read_text(enc
 
 stats = pd.DataFrame(columns=["iteration", "precision", "recall", "f1", "length", "accepted"])
 best_policy, best_f1, best_merged = None, -1, None
+best_stats = None
 
 for i in range(ITERATION_COUNT):
     if best_f1 != 1:
@@ -57,12 +67,13 @@ for i in range(ITERATION_COUNT):
         accepted = f >= best_f1
         if accepted:
             best_policy, best_f1, best_merged = policy, f, merged
+            best_stats = (p, r, f)
         stats.loc[len(stats)] = [i, p, r, f, len(policy.split()), accepted]
         print(f"precision: {p:.3f}  recall: {r:.3f}  f1: {f:.3f}  {'accepted' if accepted else 'rejected'}")
 
         # Refine from best policy (skip on last iteration)
         if i < ITERATION_COUNT - 1 and best_f1 != 1:
-            policy = upd_policy(best_policy, best_merged)
+            policy = upd_policy(best_policy, best_merged, best_stats)
 
 # Output
 (Path(__file__).parents[1] / "output" / "policy_final.txt").write_text(best_policy, encoding="utf-8")
