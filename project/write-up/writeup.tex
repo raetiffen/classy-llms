@@ -1,0 +1,233 @@
+\documentclass[12pt,notitlepage]{article}
+% Setup
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage[parfill]{parskip}
+\setlength{\parindent}{20pt}
+\usepackage{indentfirst}
+\frenchspacing
+\usepackage{setspace}
+\usepackage{booktabs}
+
+% Math and symbols
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{bm}
+\usepackage[super]{nth}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\setcounter{totalnumber}{4}
+\renewcommand{\textfraction}{0.05}
+
+% Functionality
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue,filecolor=blue,urlcolor=blue,citecolor=blue}
+\usepackage[backend=biber,style=authoryear]{biblatex}
+\addbibresource{citations.bib}
+
+% Title page
+\title{Policy-as-prompt language model classifiers: approaches to prompt refinement and reducing overfitting}
+\author{Alex Schaefer\\\texttt{alexander.schaefer@uvm.edu}\and Rae Tiffen\\\texttt{rae.tiffen@uvm.edu}}
+\date{December 8, 2026}
+
+% Document
+\begin{document}
+\maketitle
+\begin{abstract}
+    Language models are used as classifiers in a variety of text-based scenarios, including identifying spam, harmful content, and other policy violations. Policy-as-prompt language model classifiers (LMCs) compare content against a human-readable policy text, which can be refined through iterative processes to maximize the classifier's performance. We evaluate four approaches to refining policy texts: random search, a basic hillclimber algorithm, a hillclimber algorithm with a judge, and a hillclimber algorithm with a partitioned training set. We find that the hillclimber algorithm with a judge outperforms all other algorithms in maximizing out-of-training-sample F1 score, and that the partitioning approach is effective in reducing overfitting. We provide code for implementing these approaches.
+\end{abstract}
+\clearpage
+\onehalfspacing
+
+\section*{Introduction}
+
+A classifier with a threshold can be thought of as a black box which maps a set of features to a label of ``True'' or ``False''. A language model classifier (LMC) is simply one where a language model is inside the box. Where traditional classifiers typically take in a set of neat features, language models can interpret human-readable (and editable) policies and engage in reasoning on text data. This makes LMCs uniquely suited for classification problems in content moderation, where content is often text-based, rules may change frequently, and nuance is highly valued.
+
+In this paper, we consider specifically policy-as-prompt LMCs. Rather than training a language model for a given moderation task, policy-as-prompt can use any off-the-shelf model, hand it a policy text and content, and instruct it to return a label. Where training in a traditional statistical model may involve estimating coefficients or weights, training a policy-as-prompt LMC involves refining the policy text used as input for the language model. LMCs provide some direct advantages over more traditional models: because policy texts are human-readable and editable, it is easier to identify sources of bias, overly-specific rules, and rules which may become outdated as the intended use of the classifier changes. Policy texts can thus provide a more transparent and customizable approach to classification than traditional statistical models.
+
+While nearly any language model can be prompted to classify text, some models are tuned specifically for content moderation, such as OpenAI's gpt-oss-safeguard (\textcite{IntroducingGptossafeguard2025}) and Zentropi's CoPE (\parencite{chakrabartiCoPESmallLanguage2025}). These types of models are trained to read an inputted policy text alongside the content and return a label, and some also include reasoning text or estimated probabilities. This can help limit the impact of an issue that \textcite{pallaPolicyasPromptRethinkingContent2025} identify in policy-as-prompt models, where predictions can shift with small changes to a policy's formatting even when the meaning is unchanged. Previous research has considered applications of LMCs in content moderations. On Reddit, \textcite{kollaLLMMod2024CHI2024} use an LLM to identify violations of subreddit rules, while \textcite{zhanSLMModSmallLanguage2025} find that fine-tuned small language models can outperform zero-shot LLMs in moderation tasks on 15 Reddit communities. On Wikipedia, \textcite{ashkinazeSeeingAIHow2026} ask whether giving LLMs a community's rules is sufficient for them to understand its norms, and find only 64\% accuracy in detecting edits that violate the project's neutral point of view policy.
+
+Most methods for refining a policy-as-prompt LMC follow an iterative process: a policy is run on a labeled dataset, its errors are reviewed, the policy is revised, and the cycle repeats until a defined end state. \textcite{UsingGPT4Content2024} provided an early description of this process for content moderation, where policy experts label a small ``ground truth'' set, compare the classifier's labels against their own, and clarify the policy wherever the two disagree. \textcite{chakrabartiCoPESmallLanguage2025} use an iterative approach to build training data for CoPE: an LLM rewrites a draft policy, both versions label the same content, and the authors revise the policy wherever the two sets of labels disagree, repeating until they agree with an F1 score above 0.9. \textcite{amPart2What2026}, writing in partnership with Zentropi, presents this process as a method for practitioners and recommends ``hyper-literal'' policy wording, among other guidance for writing policies for LMCs. Less specific to content moderation, \textcite{youLLMasclassifierSemiSupervisedIterative2025} propose a framework for iterative refinement of LLM classifier prompts, updating the text to try and ``teach the model to emulate a human expert'', with their approach to refinement involving the identification of edge cases and the integration of LLM and/or human feedback. In a similar area, \textcite{kimRefiningReusingAnnotation2026} find that iteratively refining annotation guidelines improves LLM performance in biomedical annotation tasks.
+
+Despite the prevalence of policy-as-prompt LMCs, the behavior of policy refinement and iteration methods are relatively understudied. In this paper, we focus on this prompt engineering question: given a language model and classification task, how can one optimally refine its policy? We consider the use of hillclimber algorithms to maximize performance, and methods of reducing overfitting. We take inspiration from methods in the broader prompt optimization literature, namely \textcite{guoEvoPromptConnectingLLMs2025} and \textcite{fernandoPromptbreederSelfReferentialSelfImprovement2023} which implement powerful algorithms for refining prompts; however, we are more limited computationally and do not directly implement their approaches (which rely on large populations of prompts). We also consider an implementation of LLM-as-a-judge, closest to the approach of \textcite{agrawalGEPAReflectivePrompt2026}, who have an LLM reflect on failed attempts to address problems before proposing the next prompt. To this body of work, we add an approach based on partitioning the training data, in an effort to limit the overfitting that iteratively refining a policy on a fixed training set can produce.
+
+\section*{Data and methods}
+
+Our overall process follows the workflow outlined in Figure \ref{fig:workflow}. This views policy refinment as a process which takes in an initial policy text and dataset (with ground truth labels), and returns a refined policy text intended to better represent the policy for the given classifier model. The process relies on editing the policy text to maximize performance in the training sample, optimally also achieving a high F1 score out-of-sample. Effective policy refinement thus relies on learning features of the rules and data without retaining overly-specific quirks of the training set, which would cause overfitting bias.
+
+We develop Python code for a general approach to policy refinement with a drop-in iteration algorithm. Our code separates policy refinement as combinations of three main tasks: classification, evaluation, and iteration. Classification takes as input a policy text and set of content to label, and returns a set of LMC-produced labels. Evaluation takes as input the LMC-produced labels and ground truth labels, and returns precision, recall, and F1 score. The iteration task determines whether and how the classification and evaluation steps are used to improve the initial policy text, and is where we test alternative algorithms.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners, align=center, minimum height=1.1cm, inner sep=4pt},
+  arr/.style={draw, double, double distance=4pt, -{Implies}, line width=0.6pt}
+]
+\node[box, minimum width=6cm] (policy) at (0,0) {Write policy};
+\node[box, minimum width=6cm] (label) at (0,-1.8) {Human-label data\\``ground truth''};
+\node[box, minimum width=3.9cm] (train) at (-1.05,-3.6) {Training data};
+\node[box, minimum width=1.7cm] (test) at (2.15,-3.6) {Test\\data};
+\node[box, minimum width=3.9cm, text width=3.5cm] (refine) at (-1.05,-5.4) {Iteratively refine\\original policy};
+\node[box, minimum width=6cm] (compare) at (0,-7.2) {Compare original and refined\\policies on test data};
+\node[box, minimum width=6cm] (review) at (0,-9.0) {Human review for overfitting};
+\node[box, minimum width=6cm] (prod) at (0,-10.8) {New policy in production!};
+
+\draw[arr] (policy) -- (label);
+\draw[arr] (label.south -| train) -- (train);
+\draw[arr] (label.south -| test) -- (test);
+\draw[arr] (train) -- (refine);
+\draw[arr] (refine) -- (refine |- compare.north);
+\draw[arr] (test) -- (test |- compare.north);
+\draw[arr] (compare) -- (review);
+\draw[arr] (review) -- (prod);
+\end{tikzpicture}
+\caption{Policy refinement workflow}
+\label{fig:workflow}
+\end{figure}
+
+We develop and evaluate four algorithms for the iteration task, where each algorithm can be viewed as a method of exploring the space of all possible policies to find one which will most improve on the initial policy. Each algorithm takes in the training data, initial policy, and ground truth labels, and returns a refined policy. In our testing, we use a dataset of 500 Claude Opus-created comments – which we call ``squeaks'' – on AcornChat, a fake internet platform for squirrels. Across all runs, we use a Train/Test split of 2:1, and we run each algorithm three times to limit the impact of noise. For classification, we use gpt-oss-safeguard-20b from OpenAI, running locally with thinking set to ``low'' and temperature set to 0 (increases to ``medium'' and 0.5, respectively, in the event of malformed output). For other LLM tasks involved in iteration, namely the actual editing of prompts, we use Gemini-3.8-flash. Claude Opus 5.5 was used for coding tasks and in developing prompts for the classifier and refinement calls.
+
+The first algorithm is a simple random search, where we prompt an LLM for nine differently-themed rewrites of the initial policy. For example, one prompt asks the LLM to ``Keep the same structure, but reword every sentence.'', where another asks it to ``Rewrite the policy in precise, formal language.'' After running all nine versions on the training set, the algorithm selects the policy with the highest F1 score.
+
+Our other three algorithms are modifications on a hillclimber algorithm. The most basic takes the approach of asking an LLM to refine the policy text based on its performance in the previous best iteration. After using the initial policy text to classify the training data squeaks, it prompts an LLM with the policy text, a small sample of true positives/negatives, and a larger sample of false positives/negatives. The LLM is instructed to return an updated version of the policy, which is then used to classify the training data. If the new policy has a higher F1, it is accepted as the new best policy. This step – of prompting a LLM to refine the current best policy based on true/false positives/negatives and accepting if F1 improves – continues for a set amount of iterations (9, in our testing).
+
+We develop the hillclimber algorithm further with a judge, which intends to learn from failed attempts to refine the policy. The judge only activates in the event of a failed policy iteration, where it is given the previous best policy text, the failed refinement, and a selection of false positives/negatives (with notes on which were new to that iteration). The judge creates notes about why the policy failed, which is appended to the prompt in creating the policy for the next iteration.
+
+Our final algorithm is an attempt at limiting the impact of overfitting by learning on different partitions of the training set separately. The training data is separated into two halves, and the hillclimber algorithm is run within each half, producing two refined policies. Then, an LLM is instructed to combine the two policies, keeping only the aspects which are shared between both policies. Because overfitting is expressed in the form of overly-specific rules learned about specific (sets of) squeaks in the training data, by splitting the training data and keeping only the shared learnings we limit this possibility. In order for overfitting to occur, the squeaks which inspired the overly-specific rules would need to be present in both partitions. With larger datasets, this algorithm can generalize to any number of partitions.
+
+After each algorithm has returned its refined policy, we run both the initial and refined policies on the test data and compare results (precision/recall/F1). We consider an algorithm ``better'' than another if its selected policy has higher F1 in the test set. Because results can be noisy, we run each algorithm three times, and in evaluation we consider both the results of each run and the averaged result.
+
+\noindent We approach this test with three hypotheses:
+\begin{enumerate}
+    \item The random search-selected policy will perform better than the initial policy, but worse than all hillclimber algorithm-selected policies.
+    \item Among hillclimber algorithms, both the judge and partition approaches will perform better than the basic approach.
+    \item The hillclimber algorithm with partitions will have smaller overfitting bias (difference between train and test F1 score) than other hillclimber algorithms.
+\end{enumerate}
+
+\section*{Results}
+Each of the four algorithms are first analyzed separately; at the end of this section, we discuss the overall results. The appendix includes results in table form, to supplement the plots below.
+
+Due to an update in Ollama which occured between our first and second runs, the performance of gpt-oss-safeguard-20b was affected, resulting in a different initial policy baseline for the first run.
+
+\subsection*{Random search}
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{figures/random_search-runs-test.png}
+    \par\medskip
+    \includegraphics[width=\textwidth]{figures/random_search-runs-train.png}
+    \caption{Random search results}
+    \label{fig:random_search-runs}
+\end{figure}
+The random search algorithm results (figure \ref{fig:random_search-runs}) were as expected. While not all rewritten policies outperformed the initial policy in the training data, the algorithms selected policies which outperformed the initial policy in the test data. By asking an LLM to create variants of the initial policy, the random search algorithm essentially surveys the nearby policy space to find a slightly-better-performing policy text.
+
+Interestingly, in both the second and third runs the second rewrite of the initial policy was selected. This rewrite prompted the LLM to ``Rewrite the policy as short prose paragraphs rather than lists'', which contradicts standard recommendations for policy texts.
+
+\subsection*{Basic hillclimber}
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{figures/hillclimber-basic-runs-test.png}
+    \par\medskip
+    \includegraphics[width=\textwidth]{figures/hillclimber-basic-runs-train.png}
+    \caption{Basic hillclimber results}
+    \label{fig:hillclimber-basic-runs}
+\end{figure}
+The basic hillclimber algorithm results (figure \ref{fig:hillclimber-basic-runs}) were as expected. In all three runs, the selected policy provided moderate gains in F1 score in the test data, as compared to the initial policy.
+
+Reviewing the behavior in training data, all three runs saw the pattern increasing F1 score to an eventual plateau, with each improvement generally being smaller than the previous. Similarly, policy text length initially increased rapidly then seemed to plateau.
+
+\subsection*{Hillclimber with a judge}
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{figures/hillclimber-judge-runs-test.png}
+    \par\medskip
+    \includegraphics[width=\textwidth]{figures/hillclimber-judge-runs-train.png}
+    \caption{Hillclimber with a judge results}
+    \label{fig:hillclimber-judge-runs}
+\end{figure}
+
+The hillclimber with a judge algorithm results (figure \ref{fig:hillclimber-judge-runs}) were better than expected. In all three runs, the selected policy provided large gains in F1 score in the test data, as compared to the initial policy.
+
+Like the basic hillclimber policy, we observe large F1 gains gradually shrinking to a plateau. This is expected behavior in hillclimber algorithms, with diminishing returns to further exploration of the policy space.
+
+\subsection*{Hillclimber with partitions}
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/hillclimber-basic-partition-runs-test.png}
+    \par\medskip
+    \includegraphics[width=0.85\textwidth]{figures/hillclimber-basic-partition-runs-train.png}
+    \caption{Hillclimber with partitions results}
+    \label{fig:hillclimber-basic-partition-runs}
+\end{figure}
+The hillclimber with partitions results (figure \ref{fig:hillclimber-basic-partition-runs}) were roughly as expected. In all three runs, the selected policy provided moderate gains in F1 score in the test data, as compared to the initial policy.
+
+Because there are three runs with two partitions per run, we have six curves for training set performance across iterations. Because these partitions are relatively small (165 squeaks), it is easier to achieve higher F1 scores. In one case – the first partition for run 2 – the training run achieved a perfect F1 score and ended early.
+
+\subsection*{Overall results}
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{figures/test-comparison-mean.png}
+    \par\medskip
+    \includegraphics[width=\textwidth]{figures/test-f1-gain-slide-mean.png}
+    \caption{Overall results}
+    \label{fig:test-comparison-mean}
+\end{figure}
+The overall results (figure \ref{fig:test-comparison-mean}) compare the algorithms side-by-side, including both the results of individual runs and the mean of each. The first plot illustrates how each algorithm's selected policy improved on the F1/precision/recall from the initial policy. All four algorithms in all three runs provided improvements in precision and recall from the initial policy.
+
+The second plot illustrates the difference between each algorithm's selected policy's F1 in the training set and in the test set, which is a measure of overfitting. That is, if a policy text experiences overfitting, we expect it will have higher F1 in the training data than in the test data. We see overfitting with the hillclimber and hillclimber judge algorithms, and interestingly negative overfitting with the random search and hillclimber partition algorithms. We expect this negative result to be from noise resulting from small sample size, rather than truly negative overfitting which would imply that the learned policy somehow performs better outside of the training set.
+
+Across all runs, the hillclimber algorithm with a judge outperformed all other algorithms in achieving the policy with the highest F1 in the test set. Note that both the hillclimber and hillclimber with partitions algorithms had very similar performance in the test set, but very different overfitting patterns.
+
+\section*{Discussion}
+
+Overall, we find results generally consistent with our starting three hypotheses:
+\begin{enumerate}
+    \item Random search identifies policy texts which are improvements on the initial policy and worse than hillclimber algorithm-selected policies.
+    \item Among hillclimber algorithms, the judge algorithm performed best, and all algorithms performed better than random search. We initially hypothesized that the algorithm incorporating partitions would perform better than the basic algorithm, but this was not identified.
+    \item We did observe smaller overfitting bias for the hillclimber algorithm with partitions, as compared to the other two hillclimber algorithms.
+\end{enumerate}
+
+Random search, which served as our baseline for the more complicated algorithms, experienced surprisingly high variance in its results between the three runs. One run barely exceeded the initial policy's F1, another rivaled the basic hillclimber algorithm, and the third fell in between. Due to its variability and overall low scores, we do not view random search as an effective method for policy refinement.
+
+The set of hillclimber algorithms provide promising approaches which we believe can be useful for practicioners and serve as a basis for future research into policy refinement methods. The incorporation of a judge algorithm saw significant gains in both precision and recall as compared to the basic hillclimber algorithm, without a noticeable change in overfitting bias. We expect further research could explore more complicated approaches to the refinement process, through more involved judge prompts or perhaps directly incorporating the classifier's reasoning notes. For example, in a very large dataset, the judge prompt itself could be iteratively modified in the style of \textcite{fernandoPromptbreederSelfReferentialSelfImprovement2023}.
+
+Our findings provide evidence that the partitions approach, of partitioning the training dataset and combining the resulting policies based on shared rules, does reduce overfitting bias. However, it does not seem to result in a noticeable change in final scores. We believe future research into partition algorithms could be useful, possibly exploring tournament-style combinations of many partitions, though this would require much larger datasets and greater processing power. Because the final scores do not sizably differ from the basic hillclimber algorithm, we are unable to determine whether the partition algorithm provides real benefits.
+
+Our results are limited by sample size on two fronts: our dataset of ground truth labels includes 500 squeaks, and we have three runs of each algorithm. With a larger dataset, we could have considered combining the partition and judge algorithms, but at present the partition algorithm on its own was reaching near-perfect F1 scores in each training data partition. With many more runs, we could have approached the results from a statistical standpoint to obtain a better picture of the variance in these algorithms' output.
+
+We expect these results to provide useful background for future researchers into this topic, and for practicioners considering developing prompt refinement tools.
+
+\clearpage
+\printbibliography
+\clearpage
+\section*{Appendix}
+\begin{table}[h]
+    \centering
+    \caption{Random search results}
+    \vspace{0.2em}
+    \input{tables/random_search-runs}
+\end{table}
+\vspace{-1em}
+\begin{table}[h]
+    \centering
+    \caption{Basic hillclimber results}
+    \vspace{0.2em}
+    \input{tables/hillclimber-basic-runs}
+\end{table}
+\vspace{-1em}
+\begin{table}[h]
+    \centering
+    \caption{Hillclimber with a judge results}
+    \vspace{0.2em}
+    \input{tables/hillclimber-judge-runs.tex}
+\end{table}
+\vspace{-1em}
+\begin{table}[h]
+    \centering
+    \caption{Hillclimber with partitions results}
+    \vspace{0.2em}
+    \input{tables/hillclimber-basic-partition-runs.tex}
+\end{table}
+
+
+\end{document}

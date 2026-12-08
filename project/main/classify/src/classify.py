@@ -38,7 +38,6 @@ for i in tqdm(labels["id"], desc="Classifying", leave=False):
         if tries == 3 and okay == False:
             raise RuntimeError(f"Failed to classify {i}: {label.message.content}")
     labels.loc[labels["id"] == i, "label"] = label.message.content.strip()
-
 # Add labels to output folder
 labels.to_csv(Path(__file__).parents[1] / "output" / "labeled.csv", index=False)
 
