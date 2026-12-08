@@ -1,0 +1,1 @@
+Copyright (c) [2026] [Alex Schaefer and Rae Tiffen]
